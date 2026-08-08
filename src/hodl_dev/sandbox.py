@@ -111,16 +111,19 @@ def landlock_preexec(
     return apply
 
 
-def bounded_preexec(
-    *, file_size_limit: int, nested: Callable[[], None] | None = None
-) -> Callable[[], None]:
-    """Bound every child-created file and optionally apply a second child restriction."""
+def process_preexec(
+    *, file_size_limit: int | None, nested: Callable[[], None] | None
+) -> Callable[[], None] | None:
+    """Compose explicitly selected child resource and sandbox restrictions."""
 
-    if file_size_limit < 1:
+    if file_size_limit is not None and file_size_limit < 1:
         raise ExecutorError("child file-size limit must be positive")
+    if file_size_limit is None and nested is None:
+        return None
 
     def apply() -> None:
-        resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
+        if file_size_limit is not None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (file_size_limit, file_size_limit))
         if nested is not None:
             nested()
 

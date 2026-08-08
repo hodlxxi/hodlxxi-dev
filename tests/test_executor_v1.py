@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import resource
+import signal
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,7 +14,10 @@ from hodl_dev.errors import ExecutorError, ExecutorTimeoutError, WorkspaceError
 from hodl_dev.executor import AgentRequest, CodexCliExecutor
 from hodl_dev.models import SCHEMA_VERSION, DevelopmentRun, Phase
 from hodl_dev.safety import constrained_environment, sanitize_text
+from hodl_dev.sandbox import process_preexec
 from hodl_dev.workspace import WorktreeManager
+
+_OLD_CODEX_FILE_SIZE_LIMIT = 64 * 1024 * 1024
 
 
 def test_codex_executor_confines_cwd_environment_and_source(
@@ -83,6 +90,70 @@ capture.write_text(json.dumps({{
     }
 
 
+def test_codex_control_runtime_inherits_parent_file_limit_and_can_grow_past_old_bound(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    run = _isolated_run(tmp_path, git_repository)
+    capture = Path(run.workspace_path) / "resource-limit.json"
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    runtime_file = codex_home / "runtime-state.sqlite"
+    parent_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+    fake = _fake_codex(
+        tmp_path,
+        f"""
+import resource, signal
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+runtime_file = pathlib.Path({str(runtime_file)!r})
+with runtime_file.open('wb') as handle:
+    handle.seek({_OLD_CODEX_FILE_SIZE_LIMIT})
+    handle.write(b'x')
+pathlib.Path({str(capture)!r}).write_text(json.dumps({{
+    'file_size_limit': resource.getrlimit(resource.RLIMIT_FSIZE),
+}}), encoding='utf-8')
+""",
+    )
+    executor = CodexCliExecutor(fake, codex_home=codex_home)
+
+    try:
+        result = executor.execute(_request(run))
+        recorded = json.loads(capture.read_text(encoding="utf-8"))
+
+        assert result.session_id == "fake-session-1"
+        assert tuple(recorded["file_size_limit"]) == parent_limit
+        assert tuple(recorded["file_size_limit"]) != (
+            _OLD_CODEX_FILE_SIZE_LIMIT,
+            _OLD_CODEX_FILE_SIZE_LIMIT,
+        )
+        assert runtime_file.stat().st_size == _OLD_CODEX_FILE_SIZE_LIMIT + 1
+    finally:
+        runtime_file.unlink(missing_ok=True)
+
+
+def test_old_codex_file_limit_reproduces_sigxfsz_with_sparse_file(tmp_path: Path) -> None:
+    runtime_file = tmp_path / "old-boundary-runtime-state.sqlite"
+    script = (
+        "import signal, sys\n"
+        "signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n"
+        "handle = open(sys.argv[1], 'wb')\n"
+        "handle.seek(int(sys.argv[2]))\n"
+        "handle.write(b'x')\n"
+    )
+    preexec = process_preexec(file_size_limit=_OLD_CODEX_FILE_SIZE_LIMIT, nested=None)
+
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", script, str(runtime_file), str(_OLD_CODEX_FILE_SIZE_LIMIT)],
+            check=False,
+            capture_output=True,
+            preexec_fn=preexec,
+        )
+    finally:
+        runtime_file.unlink(missing_ok=True)
+
+    assert completed.returncode == -signal.SIGXFSZ
+
+
 def test_codex_executor_refuses_source_as_assigned_workspace(
     tmp_path: Path, git_repository: Path
 ) -> None:
@@ -118,6 +189,29 @@ def test_codex_executor_nonzero_is_failure(tmp_path: Path, git_repository: Path)
 
     with pytest.raises(ExecutorError, match="status 7"):
         executor.execute(_request(run))
+
+
+def test_codex_executor_classifies_sigxfsz_termination(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    run = _isolated_run(tmp_path, git_repository)
+    fake = _fake_codex(
+        tmp_path,
+        "import signal\nsignal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n"
+        "os.kill(os.getpid(), signal.SIGXFSZ)",
+        write_response=False,
+    )
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    executor = CodexCliExecutor(fake, codex_home=codex_home)
+
+    with pytest.raises(ExecutorError) as raised:
+        executor.execute(_request(run))
+
+    assert str(raised.value) == (
+        f"Codex INSPECT terminated by SIGXFSZ (signal {signal.SIGXFSZ.value}): "
+        "no bounded diagnostic output"
+    )
 
 
 def test_environment_allowlist_and_redaction(tmp_path: Path) -> None:
