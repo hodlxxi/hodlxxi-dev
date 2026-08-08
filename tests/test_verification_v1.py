@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import signal
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from hodl_dev.models import (
 )
 from hodl_dev.verification import SafeVerifier
 from hodl_dev.workspace import WorktreeManager
+
+_VERIFICATION_FILE_SIZE_LIMIT = 16 * 1024 * 1024
 
 
 def test_actual_zero_exit_verifier_can_pass(tmp_path: Path, git_repository: Path) -> None:
@@ -47,6 +50,58 @@ def test_nonzero_verifier_cannot_become_pass(tmp_path: Path, git_repository: Pat
 
     assert result.outcome is Outcome.FAIL
     assert result.command_results[0].return_code not in {None, 0}
+
+
+def test_verification_process_receives_file_size_limit(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    _commit_test(
+        git_repository,
+        "test_resource_limit.py",
+        "import resource\nimport unittest\n\n"
+        "class ResourceLimitTest(unittest.TestCase):\n"
+        "    def test_file_size_limit(self):\n"
+        "        self.assertEqual(\n"
+        "            resource.getrlimit(resource.RLIMIT_FSIZE),\n"
+        f"            ({_VERIFICATION_FILE_SIZE_LIMIT}, {_VERIFICATION_FILE_SIZE_LIMIT}),\n"
+        "        )\n",
+    )
+    run = _run(tmp_path, git_repository)
+
+    result = SafeVerifier().run(run, [_unittest_command("test_resource_limit.py")])
+
+    assert result.outcome is Outcome.PASS
+    assert result.command_results[0].return_code == 0
+
+
+def test_verification_file_growth_past_limit_fails_closed(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    artifact_name = "oversized-verifier-output.bin"
+    _commit_test(
+        git_repository,
+        "test_file_growth.py",
+        "import pathlib\nimport signal\nimport unittest\n\n"
+        "class FileGrowthTest(unittest.TestCase):\n"
+        "    def test_file_growth(self):\n"
+        "        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)\n"
+        f"        target = pathlib.Path({artifact_name!r})\n"
+        "        with target.open('wb') as handle:\n"
+        f"            handle.seek({_VERIFICATION_FILE_SIZE_LIMIT})\n"
+        "            handle.write(b'x')\n",
+    )
+    run = _run(tmp_path, git_repository)
+    artifact = Path(run.workspace_path) / artifact_name
+
+    try:
+        result = SafeVerifier().run(run, [_unittest_command("test_file_growth.py")])
+
+        assert result.outcome is Outcome.FAIL
+        assert result.command_results[0].return_code == -signal.SIGXFSZ
+        if artifact.exists():
+            assert artifact.stat().st_size <= _VERIFICATION_FILE_SIZE_LIMIT
+    finally:
+        artifact.unlink(missing_ok=True)
 
 
 def test_verifier_timeout_is_fail_evidence(tmp_path: Path, git_repository: Path) -> None:

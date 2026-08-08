@@ -29,7 +29,7 @@ from hodl_dev.safety import (
     sha256_bytes,
     sha256_file,
 )
-from hodl_dev.sandbox import bounded_preexec, network_namespace_prefix
+from hodl_dev.sandbox import network_namespace_prefix, process_preexec
 
 _SHELL_METACHARACTERS: Final = frozenset({"|", "||", "&&", ";", ">", ">>", "<", "`"})
 _ALLOWED_NPM_SCRIPTS: Final = frozenset(
@@ -57,6 +57,7 @@ _CODE_SUFFIXES: Final = frozenset(
         ".tsx",
     }
 )
+_VERIFICATION_FILE_SIZE_LIMIT: Final = 16 * 1024 * 1024
 
 
 def parse_proposed_commands(value: object) -> list[VerificationCommand]:
@@ -266,7 +267,10 @@ class SafeVerifier:
                         stdout=stdout_handle,
                         stderr=stderr_handle,
                         start_new_session=True,
-                        preexec_fn=bounded_preexec(file_size_limit=16 * 1024 * 1024),
+                        preexec_fn=process_preexec(
+                            file_size_limit=_VERIFICATION_FILE_SIZE_LIMIT,
+                            nested=None,
+                        ),
                     )
                     try:
                         return_code: int | None = process.wait(

@@ -17,7 +17,7 @@ from typing import Protocol
 from hodl_dev.errors import ExecutorError, ExecutorTimeoutError, RoutingError
 from hodl_dev.models import DevelopmentRun, Outcome, Phase, ReviewResult, VerificationResult
 from hodl_dev.safety import constrained_environment, sanitize_text, sha256_bytes, sha256_file
-from hodl_dev.sandbox import bounded_preexec, landlock_preexec
+from hodl_dev.sandbox import landlock_preexec, process_preexec
 from hodl_dev.workspace import assert_isolated_workspace
 
 
@@ -215,7 +215,7 @@ class CodexCliExecutor:
                 if self._use_outer_landlock
                 else None
             )
-            preexec = bounded_preexec(file_size_limit=64 * 1024 * 1024, nested=outer_landlock)
+            preexec = process_preexec(file_size_limit=None, nested=outer_landlock)
             try:
                 with (
                     stdout_path.open("wb") as stdout_handle,
@@ -256,7 +256,7 @@ class CodexCliExecutor:
             if return_code != 0:
                 detail = redacted_stderr or "no bounded diagnostic output"
                 raise ExecutorError(
-                    f"Codex {request.phase.value} exited with status {return_code}: {detail}"
+                    f"Codex {request.phase.value} {_return_code_description(return_code)}: {detail}"
                 )
             response = _load_response(last_message_path)
             session_id, observed_commands = _parse_jsonl(stdout_path)
@@ -411,6 +411,17 @@ def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         return
+
+
+def _return_code_description(return_code: int) -> str:
+    if return_code >= 0:
+        return f"exited with status {return_code}"
+    signal_number = -return_code
+    try:
+        signal_name = signal.Signals(signal_number).name
+    except ValueError:
+        return f"terminated by signal {signal_number}"
+    return f"terminated by {signal_name} (signal {signal_number})"
 
 
 def _read_bounded(path: Path, *, limit: int, keep_tail: bool) -> bytes:
