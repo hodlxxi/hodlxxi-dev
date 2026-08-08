@@ -19,3 +19,15 @@ class RoutingError(HodlDevError):
 
 class WorkspaceError(HodlDevError):
     """A source repository or isolated workspace is invalid."""
+
+
+class ExecutorError(HodlDevError):
+    """An agent executor was unavailable or failed safely."""
+
+
+class ExecutorTimeoutError(ExecutorError):
+    """An agent invocation exceeded its configured deadline."""
+
+
+class VerificationError(HodlDevError):
+    """A proposed verification command could not be proven safe."""

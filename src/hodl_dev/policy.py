@@ -37,6 +37,8 @@ class Action(StrEnum):
     SECURITY_SENSITIVE_DEVELOPMENT = "security_sensitive_development"
     LOCAL_COMMIT = "local_commit"
     PR_PREPARATION = "pr_preparation"
+    GIT_PUSH = "git_push"
+    PR_CREATION = "pr_creation"
 
     MERGE = "merge"
     STAGING_DEPLOY = "staging_deploy"
@@ -87,8 +89,15 @@ _AUTONOMOUS_ACTIONS: Final = frozenset(
         Action.REGRESSION_TEST,
         Action.INDEPENDENT_REVIEW,
         Action.SECURITY_SENSITIVE_DEVELOPMENT,
+    }
+)
+
+_DEFERRED_ACTIONS: Final = frozenset(
+    {
         Action.LOCAL_COMMIT,
+        Action.GIT_PUSH,
         Action.PR_PREPARATION,
+        Action.PR_CREATION,
     }
 )
 
@@ -107,11 +116,13 @@ _HUMAN_GATED_ACTIONS: Final = {
     Action.RELEASE_AUTHORITY_MUTATION: HumanGate.AUTHORITY_MUTATION_APPROVAL,
 }
 
-DEFAULT_FORBIDDEN_ACTIONS: Final = tuple(action.value for action in _HUMAN_GATED_ACTIONS)
+DEFAULT_FORBIDDEN_ACTIONS: Final = tuple(action.value for action in _HUMAN_GATED_ACTIONS) + tuple(
+    sorted(action.value for action in _DEFERRED_ACTIONS)
+)
 
 
 class PolicyEngine:
-    """Default-deny policy. V0 records gates but cannot approve or execute them."""
+    """Default-deny policy; the development graph cannot approve or execute gates."""
 
     def evaluate(self, action: Action | str, run: DevelopmentRun | None = None) -> PolicyDecision:
         try:
@@ -130,6 +141,12 @@ class PolicyEngine:
                 code=f"HUMAN_APPROVAL_REQUIRED:{known_action.value}",
                 reason=f"{known_action.value} is outside autonomous development authority",
                 required_gate=_HUMAN_GATED_ACTIONS[known_action],
+            )
+        if known_action in _DEFERRED_ACTIONS:
+            return PolicyDecision(
+                effect=PolicyEffect.BLOCK,
+                code=f"V2_ACTION_NOT_AVAILABLE:{known_action.value}",
+                reason=f"{known_action.value} is intentionally deferred until V2",
             )
         if run is not None and known_action.value in run.forbidden_actions:
             return PolicyDecision(

@@ -1,7 +1,7 @@
 # Human gates
 
-Human gates identify authority that the development graph does not possess. They are
-durable blockers, not prompts that an agent can approve for itself.
+Human gates identify authority the development graph does not possess. They are
+durable blockers, never prompts that an agent can approve for itself.
 
 | Gate | Examples |
 | --- | --- |
@@ -14,8 +14,11 @@ durable blockers, not prompts that an agent can approve for itself.
 | `SCOPE_EXPANSION_APPROVAL` | Material files/components outside approved scope |
 | `UNKNOWN_ACTION_APPROVAL` | Action absent from the allowlist |
 
-On a required gate, V0 appends a typed blocker and atomically sets both phase and
-status to `BLOCKED`. There is no `approve`, `merge`, or `deploy` CLI command and no
-production connector. Approval interrupts belong to the separate Release Graph
-planned for V4. Development scope approval may be added earlier as an explicit,
-audited state revision, but it must never silently clear a blocker.
+On a required gate, V1 appends a typed blocker and atomically sets phase/status to
+`BLOCKED`. There is no `approve`, `commit`, `push`, `pr`, `merge`, or `deploy` CLI
+command and no production connector.
+
+Security-sensitive implementation is not a human gate: it proceeds autonomously in
+the worktree with enhanced verifier evidence and independent review. Scope approval
+may later become an explicit audited state revision, but must never silently clear a
+blocker. Release authority remains in the separate future Release Graph.
