@@ -70,6 +70,17 @@ def test_unknown_action_is_blocked(policy: PolicyEngine) -> None:
     assert not decision.allowed
 
 
+@pytest.mark.parametrize(
+    "action",
+    [Action.LOCAL_COMMIT, Action.GIT_PUSH, Action.PR_PREPARATION, Action.PR_CREATION],
+)
+def test_v2_authority_actions_remain_blocked(policy: PolicyEngine, action: Action) -> None:
+    decision = policy.evaluate(action)
+
+    assert decision.effect is PolicyEffect.BLOCK
+    assert decision.code.startswith("V2_ACTION_NOT_AVAILABLE:")
+
+
 def test_mandatory_human_gate_blocks_run(
     run_factory: Callable[[], DevelopmentRun], policy: PolicyEngine
 ) -> None:

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hodlxxi-dev-control-plane"
-version = "0.1.0"
-description = "Deterministic HODLXXI development control plane"
+version = "1.0.0"
+description = "Autonomous HODLXXI development control plane with deterministic authority"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

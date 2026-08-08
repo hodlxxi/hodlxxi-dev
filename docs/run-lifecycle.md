@@ -1,15 +1,14 @@
 # Run lifecycle
 
-## Creation
+## Creation and autonomous execution
 
-`hodl-dev run` performs only deterministic setup:
+`hodl-dev run`:
 
-1. Validate the objective and inspect the local git repository.
-2. Capture the protected source path, base branch, and exact base SHA.
-3. Create a disjoint run branch and git worktree.
-4. Save schema-versioned JSON state at `INSPECT` with status `ACTIVE`.
-
-The run then follows this graph, one checkpoint per resume:
+1. validates the objective and exact local git base;
+2. creates a disjoint run branch/worktree under an external recorded root;
+3. records the base SHA, source fingerprint, worktree identity, limits, and backend;
+4. saves schema-v2 state at `INSPECT`; and
+5. executes phases until `READY_FOR_PR` or `BLOCKED`.
 
 ```text
 INSPECT -> SCOPE -> PLAN -> IMPLEMENT -> VERIFY
@@ -22,32 +21,43 @@ INSPECT -> SCOPE -> PLAN -> IMPLEMENT -> VERIFY
                                                                   +-> VERIFY
 ```
 
-At `VERIFY` and `REVIEW`, absent or `UNKNOWN` evidence leaves the run in place.
-`REPAIR -> VERIFY` increments `iteration` and invalidates earlier verification for
-routing purposes. Any blocker routes to terminal `BLOCKED`.
+Every agent phase has a strict JSON response schema. INSPECT records repository
+instructions/git/relevant-file findings. SCOPE sets the initial minimal file-pattern
+allowlist and acceptance criteria. PLAN records ordered work. IMPLEMENT and REPAIR
+may edit only the worktree. VERIFY is never delegated: the orchestrator classifies
+and runs commands itself. DIAGNOSE receives the actual failing command evidence.
+REVIEW starts a new read-only session and examines the actual diff and evidence.
 
-## V0 checkpoint semantics
+## Failure and repair
 
-`resume` advances exactly one edge. Preparatory checkpoints (`INSPECT`, `SCOPE`,
-`PLAN`, `IMPLEMENT`, `DIAGNOSE`, and `REPAIR`) are deterministic acknowledgements in
-V0. A future executor will perform and record the associated work before asking the
-router to advance.
+A nonzero/timeout verifier result deterministically routes to DIAGNOSE. REPAIR may
+apply a minimal in-scope edit, then routing increments `iteration`, invalidates stale
+effective evidence, and returns to VERIFY. Review failures also route to REPAIR and
+therefore require fresh verification.
 
-At evidence gates, use structured input:
+Limits are durable and configurable. The run blocks on maximum repairs, repeated
+identical failure fingerprints, repeated no-diff repairs, unsafe/no meaningful
+verification, insufficient enhanced evidence, or an `UNKNOWN` review. Scope never
+widens automatically.
 
-```bash
-hodl-dev resume <run-id> --result FAIL --summary "pytest: one regression"
-hodl-dev resume <run-id>                         # DIAGNOSE -> REPAIR
-hodl-dev resume <run-id>                         # REPAIR -> VERIFY, iteration + 1
-hodl-dev resume <run-id> --result PASS --summary "pytest: all passed"
-```
+## Resume, status, and cleanup
 
-For an enhanced run, add `--enhanced` only when the evidence actually satisfies the
-enhanced verification/review procedure.
+`status` reads durable state and recent trace without contacting an agent. `resume`
+continues from the exact persisted phase after full worktree/source revalidation; it
+does not require operator PASS/FAIL checkpoints in normal V1 operation.
+
+Manual `--result` injection remains a checkpoint-only debug/recovery path. It cannot
+override policy or worktree validation and `UNKNOWN` still does not advance.
+
+`cleanup` is explicit, idempotent after success, and terminal-only. It revalidates
+ownership and requires the run branch still equal the base SHA before force-removing
+the exact dirty worktree and deleting that branch. It never targets the source
+checkout, and it retains the run JSON and structured evidence. No BLOCKED evidence
+is deleted automatically.
 
 ## Terminal meaning
 
-`READY_FOR_PR` means local development evidence and review passed. It does not mean
-committed, pushed, merged, released, or deployed. `BLOCKED` means code refused to
-continue without a new operator-controlled workflow. Neither terminal has an
-outgoing V0 edge.
+`READY_FOR_PR` means implementation, actual local verification, and independent
+review passed for the current iteration. It does not mean committed, pushed, PR
+created, merged, released, or deployed. `BLOCKED` means deterministic code refused
+to continue; neither state has an outgoing development edge.

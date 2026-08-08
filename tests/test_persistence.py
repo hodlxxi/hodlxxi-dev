@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from hodl_dev.errors import PersistenceError, StateValidationError
-from hodl_dev.models import DevelopmentRun, Phase
+from hodl_dev.models import SCHEMA_VERSION, DevelopmentRun, Phase
 from hodl_dev.persistence import RunStore
 from hodl_dev.routing import Router
 
@@ -91,3 +91,45 @@ def test_state_rejects_source_as_workspace(
 
     with pytest.raises(StateValidationError, match="must be disjoint"):
         run.validate()
+
+
+def test_schema_v1_has_one_explicit_strict_migration(
+    tmp_path: Path, run_factory: Callable[[], DevelopmentRun]
+) -> None:
+    store = RunStore(tmp_path / "runs")
+    store.root.mkdir(parents=True)
+    run = run_factory()
+    run.workspace_path = str((tmp_path / run.run_id).resolve())
+    raw = run.to_dict()
+    raw["schema_version"] = 1
+    for field in (
+        "workspace_root",
+        "protected_source_digest",
+        "verification_commands",
+        "diagnoses",
+        "executor_backend",
+        "agent_session_id",
+        "reviewer_session_ids",
+        "inspection",
+        "implementation_plan",
+        "max_repair_iterations",
+        "repeated_failure_limit",
+        "no_progress_limit",
+        "failure_fingerprints",
+        "no_progress_count",
+        "last_diff_digest",
+        "agent_timeout_seconds",
+        "verification_timeout_seconds",
+        "trace",
+        "workspace_state",
+        "cleanup_at",
+    ):
+        raw.pop(field)
+    raw["review_result"] = {"outcome": "UNKNOWN", "summary": "", "enhanced": False}
+    store.path_for("test-run").write_text(json.dumps(raw), encoding="utf-8")
+
+    migrated = store.load("test-run")
+
+    assert migrated.schema_version == SCHEMA_VERSION
+    assert migrated.executor_backend == "checkpoint"
+    assert migrated.workspace_root == str(Path(migrated.workspace_path).parent)

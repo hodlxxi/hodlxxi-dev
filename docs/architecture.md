@@ -5,69 +5,87 @@
 `hodlxxi-dev` is a development control plane outside HODLXXI product/runtime
 repositories. Product repositories own their `AGENTS.md`, tests, architecture
 contracts, and local invariants. This repository owns cross-repository run state,
-isolation, policy, routing, and checkpoints.
+isolation, policy, deterministic routing, agent execution, and evidence.
 
-V0 has no production or staging connector, credential field, merge operation,
-deployment node, release graph, or product runtime dependency.
+V1 has no production or staging connector, credential field, commit/push/PR
+operation, merge operation, deployment node, release graph, or product runtime
+dependency.
 
-## Components
+## Components and authority
 
 | Component | Authority |
 | --- | --- |
-| `models.py` | Versioned typed run schema and validation |
+| `models.py` | Strict schema-v2 state, v1 migration, and validation |
 | `persistence.py` | Atomic local JSON create/save/load |
-| `policy.py` | Allowlist, default deny, enhanced security checks, human gates |
-| `workspace.py` | Protected-source inspection and isolated git worktree creation |
+| `policy.py` | Allowlist, default deny, enhanced assurance, human gates |
+| `workspace.py` | Worktree creation, identity/fingerprint checks, diff evidence, cleanup |
 | `routing.py` | One-edge deterministic state transitions |
-| `executor.py` | V0 structured checkpoint evidence; no LLM or command execution |
-| `orchestrator.py` | Small application service joining the components |
-| `cli.py` | `run`, `status`, and `resume` operations |
+| `executor.py` | Replaceable protocol, deterministic mock/checkpoint, Codex CLI adapter |
+| `sandbox.py` | Landlock write confinement and network-namespace capability checks |
+| `verification.py` | Safe command classification and return-code-backed evidence |
+| `phases.py` | Strict agent response schemas and bounded phase prompts |
+| `orchestrator.py` | Autonomous phase handlers and bounded repair/review loop |
+| `cli.py` | `run`, `status`, `resume`, and `cleanup` operations |
 
-The dependency direction is inward: CLI and orchestration call deterministic domain
-modules. Domain modules do not call an agent. Model output can never choose a
-permission, bypass a gate, or declare a terminal state.
+The dependency direction remains inward. Model output cannot choose a permission,
+broaden scope, route a phase, manufacture verifier evidence, bypass a gate, or set a
+terminal status.
 
-## Isolation
+## Real executor decision
 
-`hodl-dev run` reads the source repository's top level, branch, and base commit, then
-creates a run-owned branch and git worktree under the external control-plane state
-root. Source and workspace paths must be disjoint: the source itself, its ancestors,
-and its descendants are rejected as run workspaces. Resume validates the worktree
-root and branch before routing.
+The initial backend wraps the locally available Codex CLI, not a beta SDK. Official
+OpenAI documentation defines [`codex exec` non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+with explicit sandbox, JSONL, output-schema, and resume support. The
+[Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) is replaceable behind the same
+protocol, but the Python package is beta and was not installed on the implementation
+host. The CLI adapter adds no runtime dependency and does not invent an unsupported
+API.
 
-Git necessarily records the worktree and local branch in repository metadata. No
-tracked file in the protected source checkout is written. V0 does not remove a
-worktree automatically; automatic cleanup is deferred until lifecycle recovery is
-designed.
+Each invocation:
 
-## Execution adapter decision
+- uses argv execution without a shell and `cwd` equal to the assigned worktree;
+- revalidates branch, base SHA, worktree identity, and protected source before/after;
+- uses Codex `read-only` or `workspace-write`, never full access;
+- disables interactive approvals, user config, and exec-policy rules for a controlled
+  automation stack while still requiring repository `AGENTS.md` instructions;
+- gives model-generated commands a fixed environment with `inherit = "none"`;
+- passes saved Codex authentication only to the Codex parent process through
+  `CODEX_HOME`, never into the generated shell environment or run state;
+- recognizes only the managed Codex runtime under `CODEX_HOME` as the trusted
+  sandbox launcher, allowing its own bubblewrap-based `read-only`/`workspace-write`
+  sandbox to initialize; custom/test executables remain outer-Landlock-confined;
+- captures stdout/stderr in bounded files, persists only redacted summaries/digests,
+  enforces a timeout, and kills the process group on expiry; and
+- persists only an opaque session ID. Review forces a fresh, distinct session.
 
-V0 uses `DeterministicCheckpointAdapter`. It records explicit typed evidence only and
-cannot run shell commands or make model calls. This keeps state, policy, routing, and
-isolation testable before agent autonomy is introduced.
+## Worktree and verifier isolation
 
-The current official options reviewed for V1 are:
+Creation binds `run_id -> workspace root -> worktree -> run branch -> base SHA`.
+Resume additionally verifies the protected source top level and fingerprint, shared
+git common directory, git worktree registration, unchanged base ref, exact branch,
+and unchanged worktree HEAD. Uncommitted worktree edits are expected; a commit or
+branch mutation is tampering and blocks the run.
 
-- The [Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) supports local Codex
-  threads, resume, and filesystem sandbox presets. Its Python SDK is currently beta.
-- [Agents SDK sandbox agents](https://developers.openai.com/api/docs/guides/agents/sandboxes)
-  provide filesystem, commands, snapshots, and resumable sandbox state, but are also
-  currently beta. Their harness/compute separation matches this architecture.
-- The [Responses API shell tool](https://developers.openai.com/api/docs/guides/tools-shell)
-  supports hosted or application-owned shell execution, with explicit guidance to
-  sandbox and audit arbitrary commands.
+Managed Codex agent commands run in the CLI's explicit `read-only` or
+`workspace-write` sandbox. Only that trusted runtime may launch without the outer
+Landlock layer because Landlock would prevent bubblewrap's UID-map setup; exact
+worktree/source validation still runs before and after every turn. Custom executable
+adapters remain outer-Landlock-confined.
 
-None is a V0 dependency. V1 should place a pinned, replaceable adapter behind the
-same policy and state boundaries, evaluate it against representative repositories,
-and keep run state and approvals in the trusted harness rather than an agent
-workspace.
+Deterministic verifier commands enter a new user/network namespace first, then a
+trusted shim applies Landlock before repository code starts. They receive no
+inherited secrets, no general network namespace, no shell, and write access only to
+the worktree and a dedicated temporary directory. This permits local build/test
+caches while protecting the source checkout and control-plane state.
 
 ## Failure model
 
-- Invalid or unknown persisted schema is rejected.
-- JSON checkpoints are written to a mode-`0600` temporary file, fsynced, and atomically
-  replaced.
-- Missing verification or review evidence is `UNKNOWN` and does not advance.
-- Unknown actions and out-of-scope files block the run.
-- Missing, relocated, or branch-mismatched worktrees stop resume before routing.
-- `BLOCKED` and `READY_FOR_PR` are terminal in V0.
+- Invalid or unknown schema fields are rejected; schema v1 has one explicit migration.
+- Checkpoints are mode `0600`, fsynced, and atomically replaced.
+- Missing, nonzero, timed-out, insufficient-enhanced, or `UNKNOWN` evidence is not PASS.
+- Unknown/deferred actions, dangerous commands, and out-of-scope files block the run.
+- Missing, relocated, stale-base, source-changed, committed, or branch-mismatched
+  worktrees become durable `INVALID_WORKTREE` blockers on resume.
+- Identical failures, no-progress repairs, maximum repair iterations, agent timeouts,
+  and executor failures become structured blockers.
+- `BLOCKED` and `READY_FOR_PR` are terminal. Cleanup is explicit and terminal-only.

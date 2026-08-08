@@ -25,6 +25,10 @@ def test_cli_run_status_and_resume(
                 "Implement profile MVP",
                 "--run-id",
                 run_id,
+                "--executor",
+                "checkpoint",
+                "--json",
+                "--quiet",
                 "--state-dir",
                 str(state_dir),
                 "--workspace-root",
@@ -37,7 +41,7 @@ def test_cli_run_status_and_resume(
     assert created["current_phase"] == "INSPECT"
     assert Path(created["workspace_path"]).is_relative_to(workspace_root)
 
-    assert main(["status", run_id, "--state-dir", str(state_dir)]) == 0
+    assert main(["status", run_id, "--state-dir", str(state_dir), "--json"]) == 0
     status = json.loads(_read_stdout(capsys))
     assert status["run_id"] == run_id
     assert status["current_phase"] == "INSPECT"
@@ -51,6 +55,10 @@ def test_cli_run_status_and_resume(
                 str(state_dir),
                 "--workspace-root",
                 str(workspace_root),
+                "--executor",
+                "checkpoint",
+                "--json",
+                "--quiet",
             ]
         )
         == 0
