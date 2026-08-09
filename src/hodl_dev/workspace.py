@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -12,6 +13,8 @@ from hodl_dev.errors import WorkspaceError
 from hodl_dev.models import DevelopmentRun, RunStatus, WorkspaceState, validate_run_id
 
 _GIT_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C", "TZ": "UTC"}
+_GENERATED_BYTECODE_SUFFIXES = (".pyc", ".pyo")
+_REGULAR_GIT_MODES = {b"100644", b"100755"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +44,17 @@ def assert_isolated_workspace(source: Path, workspace: Path) -> None:
         raise WorkspaceError(
             "protected source checkout and writable run workspace must be disjoint"
         )
+
+
+def is_generated_artifact(relative_path: str) -> bool:
+    """Classify canonical repository-relative Python bytecode artifact paths."""
+
+    if not relative_path or "\\" in relative_path or "\x00" in relative_path:
+        return False
+    path = PurePosixPath(relative_path)
+    if path.is_absolute() or ".." in path.parts or path.as_posix() != relative_path:
+        return False
+    return "__pycache__" in path.parts[:-1] and path.name.endswith(_GENERATED_BYTECODE_SUFFIXES)
 
 
 class WorktreeManager:
@@ -138,6 +152,12 @@ class WorktreeManager:
             run.workspace_root = str(recorded_root)
 
     def protected_source_digest(self, repository: Path) -> str:
+        """Fingerprint protected checkout state without artifact normalization.
+
+        Generated artifacts are normalized only in writable run workspaces. Keeping
+        this fingerprint unchanged preserves the stricter protected-source boundary.
+        """
+
         repository = repository.resolve()
         digest = hashlib.sha256()
         for arguments in (
@@ -156,35 +176,39 @@ class WorktreeManager:
 
     def changed_files(self, run: DevelopmentRun) -> list[str]:
         workspace = Path(run.workspace_path).resolve()
-        tracked = _nul_paths(
-            _git_bytes(
-                workspace,
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                run.base_sha,
-                "--",
-            ),
-            "changed files",
+        tracked = _semantic_paths(
+            workspace,
+            _tracked_changed_files(workspace, run.base_sha),
+            base_sha=run.base_sha,
         )
-        return sorted(set(tracked).union(_untracked_files(workspace)))
+        untracked = _semantic_paths(workspace, _untracked_files(workspace))
+        return sorted(set(tracked).union(untracked))
 
     def diff_digest(self, run: DevelopmentRun) -> str:
         workspace = Path(run.workspace_path).resolve()
+        all_tracked = _tracked_changed_files(workspace, run.base_sha)
+        tracked = _semantic_paths(workspace, all_tracked, base_sha=run.base_sha)
+        untracked = _semantic_paths(workspace, _untracked_files(workspace))
         digest = hashlib.sha256()
-        digest.update(
-            _git_bytes(
-                workspace,
-                "diff",
-                "--binary",
-                "--no-ext-diff",
-                "--no-textconv",
-                run.base_sha,
-                "--",
+        # Always use the same per-path encoding. Switching from a repository-wide
+        # diff only when an artifact appeared would let rename detection perturb
+        # the digest even though the semantic tracked paths were unchanged.
+        for relative in tracked:
+            digest.update(
+                _git_bytes(
+                    workspace,
+                    "--literal-pathspecs",
+                    "diff",
+                    "--binary",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    run.base_sha,
+                    "--",
+                    relative,
+                )
             )
-        )
-        for relative in _untracked_files(workspace):
+        for relative in untracked:
             digest.update(relative.encode("utf-8"))
             digest.update(b"\x00")
             digest.update(_hash_file(workspace / relative))
@@ -236,6 +260,120 @@ def _resolved_git_path(repository: Path, argument: str) -> Path:
 def _untracked_files(repository: Path) -> list[str]:
     raw = _git_bytes(repository, "ls-files", "--others", "--exclude-standard", "-z")
     return _nul_paths(raw, "untracked files")
+
+
+def _tracked_changed_files(repository: Path, base_sha: str) -> list[str]:
+    return _nul_paths(
+        _git_bytes(
+            repository,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base_sha,
+            "--",
+        ),
+        "changed files",
+    )
+
+
+def _semantic_paths(
+    repository: Path, paths: list[str], *, base_sha: str | None = None
+) -> list[str]:
+    return [
+        relative
+        for relative in paths
+        if not _is_regular_generated_artifact(repository, relative, base_sha=base_sha)
+    ]
+
+
+def _is_regular_generated_artifact(
+    repository: Path, relative: str, *, base_sha: str | None
+) -> bool:
+    if not is_generated_artifact(relative):
+        return False
+    if not _worktree_entry_is_regular_or_missing(
+        repository,
+        PurePosixPath(relative),
+        allow_missing=base_sha is not None,
+    ):
+        return False
+    return base_sha is None or (
+        _base_entry_is_regular_or_missing(repository, base_sha, relative)
+        and _index_entry_is_regular_or_missing(repository, relative)
+    )
+
+
+def _worktree_entry_is_regular_or_missing(
+    repository: Path, relative: PurePosixPath, *, allow_missing: bool
+) -> bool:
+    current = repository
+    last_index = len(relative.parts) - 1
+    for index, component in enumerate(relative.parts):
+        current /= component
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            return allow_missing
+        except OSError as exc:
+            raise WorkspaceError(
+                f"could not classify generated artifact {relative}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(mode):
+            return False
+        if index == last_index:
+            return stat.S_ISREG(mode)
+        if not stat.S_ISDIR(mode):
+            return False
+    return False
+
+
+def _base_entry_is_regular_or_missing(repository: Path, base_sha: str, relative: str) -> bool:
+    raw = _git_bytes(
+        repository,
+        "--literal-pathspecs",
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        base_sha,
+        "--",
+        relative,
+    )
+    records = [record for record in raw.split(b"\x00") if record]
+    if not records:
+        return True
+    if len(records) != 1 or b"\t" not in records[0]:
+        raise WorkspaceError(f"could not classify base entry for generated artifact: {relative}")
+    metadata, raw_path = records[0].split(b"\t", 1)
+    returned = _nul_paths(raw_path + b"\x00", "base tree paths")
+    if returned != [relative]:
+        raise WorkspaceError(f"base entry path mismatch for generated artifact: {relative}")
+    mode = metadata.split(b" ", 1)[0]
+    return mode in _REGULAR_GIT_MODES
+
+
+def _index_entry_is_regular_or_missing(repository: Path, relative: str) -> bool:
+    raw = _git_bytes(
+        repository,
+        "--literal-pathspecs",
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        relative,
+    )
+    records = [record for record in raw.split(b"\x00") if record]
+    if not records:
+        return True
+    if len(records) != 1 or b"\t" not in records[0]:
+        return False
+    metadata, raw_path = records[0].split(b"\t", 1)
+    returned = _nul_paths(raw_path + b"\x00", "index paths")
+    fields = metadata.split(b" ")
+    if returned != [relative] or len(fields) != 3:
+        raise WorkspaceError(f"index entry mismatch for generated artifact: {relative}")
+    mode, _object_id, stage = fields
+    return stage == b"0" and mode in _REGULAR_GIT_MODES
 
 
 def _nul_paths(raw: bytes, field_name: str) -> list[str]:
