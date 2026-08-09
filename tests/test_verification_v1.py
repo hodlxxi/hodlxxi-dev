@@ -119,7 +119,56 @@ def test_default_commands_discovers_native_node_test_conventions(
     assert ["node", "--test"] in [command.argv for command in commands]
 
 
-def test_default_commands_uses_native_node_without_package_test_script(tmp_path: Path) -> None:
+def test_default_commands_native_node_only_avoids_inapplicable_python_and_unavailable_npm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_runtime_unavailable(monkeypatch, "npm")
+    test_path = tmp_path / "tests" / "domain.test.mjs"
+    test_path.parent.mkdir()
+    test_path.write_text("// native Node test\n", encoding="utf-8")
+    (tmp_path / "package.json").write_text(
+        json.dumps({"scripts": {"test": "node --test"}}), encoding="utf-8"
+    )
+
+    arguments = [command.argv for command in default_commands(tmp_path)]
+
+    assert arguments == [["git", "diff", "--check"], ["node", "--test"]]
+
+
+def test_default_commands_discovers_python_pytest_surface(tmp_path: Path) -> None:
+    test_path = tmp_path / "tests" / "test_domain.py"
+    test_path.parent.mkdir()
+    test_path.write_text("def test_domain():\n    assert True\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'example'\n", encoding="utf-8")
+
+    arguments = [command.argv for command in default_commands(tmp_path)]
+
+    assert arguments == [["git", "diff", "--check"], ["python3", "-m", "pytest"]]
+
+
+def test_default_commands_discovers_mixed_python_and_native_node_surfaces(
+    tmp_path: Path,
+) -> None:
+    python_test = tmp_path / "tests" / "test_domain.py"
+    python_test.parent.mkdir()
+    python_test.write_text("def test_domain():\n    assert True\n", encoding="utf-8")
+    node_test = tmp_path / "test" / "domain.test.mjs"
+    node_test.parent.mkdir()
+    node_test.write_text("// native Node test\n", encoding="utf-8")
+
+    arguments = [command.argv for command in default_commands(tmp_path)]
+
+    assert arguments == [
+        ["git", "diff", "--check"],
+        ["python3", "-m", "pytest"],
+        ["node", "--test"],
+    ]
+
+
+def test_default_commands_uses_native_node_without_package_test_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_all_runtimes_available(monkeypatch)
     test_path = tmp_path / "test" / "domain.js"
     test_path.parent.mkdir()
     test_path.write_text("// native Node test\n", encoding="utf-8")
@@ -134,7 +183,10 @@ def test_default_commands_uses_native_node_without_package_test_script(tmp_path:
     assert ["npm", "run", "lint"] in arguments
 
 
-def test_default_commands_keeps_package_test_script_semantics(tmp_path: Path) -> None:
+def test_default_commands_keeps_available_package_test_script_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_all_runtimes_available(monkeypatch)
     test_path = tmp_path / "test" / "domain.js"
     test_path.parent.mkdir()
     test_path.write_text("// native Node test\n", encoding="utf-8")
@@ -146,6 +198,70 @@ def test_default_commands_keeps_package_test_script_semantics(tmp_path: Path) ->
 
     assert ["npm", "test"] in arguments
     assert ["node", "--test"] not in arguments
+
+
+def test_default_commands_retains_unavailable_package_test_without_native_alternative(
+    tmp_path: Path, git_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_runtime_unavailable(monkeypatch, "npm")
+    _commit_test(
+        git_repository,
+        "package.json",
+        json.dumps({"scripts": {"test": "framework-tests"}}) + "\n",
+    )
+    run = _run(tmp_path, git_repository, run_id="default-npm-unavailable")
+    commands = default_commands(Path(run.workspace_path))
+    npm_command = next(command for command in commands if command.argv == ["npm", "test"])
+
+    result = SafeVerifier().run(run, [npm_command])
+
+    assert result.outcome is Outcome.FAIL
+    assert result.command_results[0].return_code == 127
+    assert not result.command_results[0].timed_out
+    assert result.command_results[0].output_summary == (
+        "verification runtime unavailable in controlled environment: npm"
+    )
+
+
+def test_explicit_persisted_unavailable_npm_is_never_silently_skipped(
+    tmp_path: Path, git_repository: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_runtime_unavailable(monkeypatch, "npm")
+    _commit_test(
+        git_repository,
+        "package.json",
+        json.dumps({"scripts": {"test": "node --test"}}) + "\n",
+    )
+    run = _run(tmp_path, git_repository, run_id="explicit-npm-unavailable")
+    run.verification_commands = [
+        VerificationCommand(category=CommandCategory.TEST, argv=["npm", "test"])
+    ]
+    run.validate()
+
+    result = SafeVerifier().run(run, run.verification_commands)
+
+    assert result.outcome is Outcome.FAIL
+    assert [item.command for item in result.command_results] == ["npm test"]
+    assert result.command_results[0].return_code == 127
+    assert result.command_results[0].output_summary == (
+        "verification runtime unavailable in controlled environment: npm"
+    )
+
+
+def test_package_json_without_test_script_does_not_invent_npm_test(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        json.dumps({"scripts": {"start": "node app.js", "test": ""}}), encoding="utf-8"
+    )
+
+    arguments = [command.argv for command in default_commands(tmp_path)]
+
+    assert ["npm", "test"] not in arguments
+
+
+def test_git_diff_check_is_the_only_autonomous_git_default(tmp_path: Path) -> None:
+    arguments = [command.argv for command in default_commands(tmp_path)]
+
+    assert arguments == [["git", "diff", "--check"]]
 
 
 def test_default_commands_ignores_non_tests_and_node_modules(tmp_path: Path) -> None:
@@ -424,6 +540,22 @@ def _node_check_command(path: str) -> VerificationCommand:
 
 def _require_node() -> None:
     assert shutil.which("node") is not None, "Node.js is required for native verifier tests"
+
+
+def _make_runtime_unavailable(monkeypatch: pytest.MonkeyPatch, unavailable_executable: str) -> None:
+    def available(executable: str, workspace: Path) -> bool:
+        del workspace
+        return executable != unavailable_executable
+
+    monkeypatch.setattr("hodl_dev.verification._runtime_available", available)
+
+
+def _make_all_runtimes_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    def available(executable: str, workspace: Path) -> bool:
+        del executable, workspace
+        return True
+
+    monkeypatch.setattr("hodl_dev.verification._runtime_available", available)
 
 
 def _run(tmp_path: Path, repository: Path, *, run_id: str = "verify-test") -> DevelopmentRun:
