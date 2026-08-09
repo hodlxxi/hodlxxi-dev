@@ -35,6 +35,9 @@ _SHELL_METACHARACTERS: Final = frozenset({"|", "||", "&&", ";", ">", ">>", "<", 
 _ALLOWED_NPM_SCRIPTS: Final = frozenset(
     {"test", "tests", "lint", "typecheck", "type-check", "check", "verify", "build"}
 )
+_NODE_SOURCE_SUFFIXES: Final = frozenset({".cjs", ".js", ".mjs"})
+_NODE_PATH_COMPONENT: Final = re.compile(r"[A-Za-z0-9_@+.-]+")
+_NODE_GLOB_CHARACTERS: Final = frozenset({"*", "?", "[", "]", "{", "}"})
 _CODE_SUFFIXES: Final = frozenset(
     {
         ".c",
@@ -109,6 +112,10 @@ def classify_command(argv: list[str]) -> CommandCategory:
         if arguments != ["diff", "--check"]:
             raise VerificationError("only `git diff --check` is an autonomous verifier command")
         return CommandCategory.DIFF_CHECK
+    if program == "node":
+        if argv[0] != "node":
+            raise VerificationError("native Node verification must use PATH-resolved `node`")
+        return _node_category(arguments)
     if program in {"npm", "pnpm", "yarn"}:
         return _javascript_category(program, arguments)
     if program == "cargo":
@@ -143,6 +150,7 @@ def default_commands(workspace: Path) -> list[VerificationCommand]:
             VerificationCommand(category=CommandCategory.TEST, argv=["python3", "-m", "pytest"])
         )
     package_path = workspace / "package.json"
+    has_package_test_script = False
     if package_path.is_file():
         try:
             package: object = json.loads(package_path.read_text(encoding="utf-8"))
@@ -151,6 +159,7 @@ def default_commands(workspace: Path) -> list[VerificationCommand]:
         if isinstance(package, dict) and isinstance(package.get("scripts"), dict):
             scripts = package["scripts"]
             if "test" in scripts:
+                has_package_test_script = True
                 commands.append(
                     VerificationCommand(category=CommandCategory.TEST, argv=["npm", "test"])
                 )
@@ -161,6 +170,8 @@ def default_commands(workspace: Path) -> list[VerificationCommand]:
                             category=_script_category(script), argv=["npm", "run", script]
                         )
                     )
+    if not has_package_test_script and _has_native_node_tests(workspace):
+        commands.append(VerificationCommand(category=CommandCategory.TEST, argv=["node", "--test"]))
     if (workspace / "Cargo.toml").is_file():
         commands.append(VerificationCommand(category=CommandCategory.TEST, argv=["cargo", "test"]))
     if (workspace / "go.mod").is_file():
@@ -337,6 +348,63 @@ def _python_module_category(module: str, arguments: list[str]) -> CommandCategor
     if module == "compileall":
         return CommandCategory.STATIC_ANALYSIS
     raise VerificationError(f"Python module is not an allowlisted verifier: {module}")
+
+
+def _node_category(arguments: list[str]) -> CommandCategory:
+    if arguments and arguments[0] == "--test":
+        selections = arguments[1:]
+        if all(_is_repository_relative_node_file(selection) for selection in selections):
+            return CommandCategory.TEST
+        raise VerificationError(
+            "node --test selections must be repository-relative .js, .cjs, or .mjs files"
+        )
+    if (
+        len(arguments) == 2
+        and arguments[0] == "--check"
+        and _is_repository_relative_node_file(arguments[1])
+    ):
+        return CommandCategory.STATIC_ANALYSIS
+    raise VerificationError(
+        "native Node verification is limited to `node --test [files...]` or `node --check <file>`"
+    )
+
+
+def _is_repository_relative_node_file(argument: str) -> bool:
+    if argument.startswith("-") or "\\" in argument:
+        return False
+    if any(character in argument for character in _NODE_GLOB_CHARACTERS):
+        return False
+    relative = argument[2:] if argument.startswith("./") else argument
+    components = relative.split("/")
+    if any(
+        component in {"", ".", ".."} or _NODE_PATH_COMPONENT.fullmatch(component) is None
+        for component in components
+    ):
+        return False
+    path = PurePosixPath(relative)
+    return not path.is_absolute() and path.suffix in _NODE_SOURCE_SUFFIXES
+
+
+def _has_native_node_tests(workspace: Path) -> bool:
+    for root, directory_names, filenames in os.walk(workspace, followlinks=False):
+        directory_names[:] = sorted(
+            name for name in directory_names if name not in {".git", "node_modules"}
+        )
+        relative_root = Path(root).relative_to(workspace)
+        inside_test_directory = "test" in relative_root.parts
+        for filename in sorted(filenames):
+            path = PurePosixPath(filename)
+            if path.suffix not in _NODE_SOURCE_SUFFIXES:
+                continue
+            stem = path.stem
+            if (
+                inside_test_directory
+                or stem == "test"
+                or (stem.startswith("test-") and len(stem) > len("test-"))
+                or re.fullmatch(r".+[._-]test", stem) is not None
+            ):
+                return True
+    return False
 
 
 def _javascript_category(program: str, arguments: list[str]) -> CommandCategory:
