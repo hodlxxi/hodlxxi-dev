@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from hodl_dev.errors import WorkspaceError
+from hodl_dev.errors import VerificationError, WorkspaceError
 from hodl_dev.executor import DeterministicMockExecutor, MockStep
 from hodl_dev.models import (
     CommandCategory,
@@ -19,6 +19,8 @@ from hodl_dev.models import (
 )
 from hodl_dev.orchestrator import DevelopmentOrchestrator
 from hodl_dev.persistence import RunStore
+from hodl_dev.phases import response_schema
+from hodl_dev.verification import SafeVerifier
 from hodl_dev.workspace import WorktreeManager
 
 _VERIFY_COMMAND = {
@@ -29,6 +31,211 @@ _SCOPED_VERIFY_COMMAND = {
     "category": "TEST",
     "argv": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_x.py"],
 }
+
+
+def test_inspect_git_discovery_is_advisory_and_scope_owns_verifier_authority(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    inspect = MockStep(
+        Phase.INSPECT,
+        {
+            "summary": (
+                "Read-only discovery considered git status --short, git ls-files, and "
+                "git diff --name-only."
+            ),
+            "instruction_files": [],
+            "git_state": "git status --short reported a clean worktree",
+            "relevant_files": ["README.md"],
+            "security_sensitive": False,
+            "requested_actions": [],
+        },
+        observed_commands=("git status --short", "git ls-files", "git diff --name-only"),
+    )
+    scope = MockStep(
+        Phase.SCOPE,
+        {
+            "summary": "Native Node source and test",
+            "components": ["node calculator"],
+            "allowed_files": ["app.js", "test/add.test.js"],
+            "acceptance_criteria": ["node test proves addition"],
+            "verification_commands": [
+                {"category": "DIFF_CHECK", "argv": ["git", "diff", "--check"]},
+                {"category": "TEST", "argv": ["node", "--test"]},
+            ],
+            "security_sensitive": False,
+            "requested_actions": [],
+        },
+    )
+    plan = MockStep(
+        Phase.PLAN,
+        {
+            "summary": "Implement the module and native test",
+            "steps": ["Add the module", "Add its native Node test"],
+            "acceptance_criteria": [],
+            "verification_commands": [],
+            "requested_actions": [],
+        },
+    )
+    implement = MockStep(
+        Phase.IMPLEMENT,
+        _edit_response(["app.js", "test/add.test.js"]),
+        _write_node_change,
+    )
+    orchestrator = _orchestrator(tmp_path, [inspect, scope, plan, implement, _pass_review()])
+    run = orchestrator.create_run(
+        git_repository,
+        "Add a dependency-free Node addition helper and test",
+        run_id="inspect-discovery-advisory",
+    )
+
+    completed, transitions = orchestrator.execute(run.run_id)
+
+    assert completed.status is RunStatus.READY_FOR_PR
+    assert [transition.to_phase for transition in transitions[:4]] == [
+        Phase.SCOPE,
+        Phase.PLAN,
+        Phase.IMPLEMENT,
+        Phase.VERIFY,
+    ]
+    assert [command.argv for command in completed.verification_commands] == [
+        ["git", "diff", "--check"],
+        ["node", "--test"],
+    ]
+    assert "git status --short" in completed.inspection.summary
+    assert not any(
+        command.argv
+        in (
+            ["git", "status", "--short"],
+            ["git", "ls-files"],
+            ["git", "diff", "--name-only"],
+        )
+        for command in completed.verification_commands
+    )
+
+
+def test_inspect_schema_rejects_verification_command_smuggling(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    schema = response_schema(Phase.INSPECT)
+    properties = schema["properties"]
+    assert isinstance(properties, dict)
+    assert "verification_commands" not in properties
+    response = dict(_inspect().response)
+    response["verification_commands"] = [
+        {"category": "DIFF_CHECK", "argv": ["git", "diff", "--check"]}
+    ]
+    orchestrator = _orchestrator(tmp_path, [MockStep(Phase.INSPECT, response)])
+    run = orchestrator.create_run(
+        git_repository, "Attempt INSPECT verifier smuggling", run_id="inspect-smuggle"
+    )
+
+    completed, transitions = orchestrator.execute(run.run_id)
+
+    assert transitions == []
+    assert completed.status is RunStatus.BLOCKED
+    assert completed.blockers[-1].code == "EXECUTOR_FAILURE"
+    assert completed.blockers[-1].message == (
+        "invalid INSPECT response: unknown verification_commands"
+    )
+    assert completed.verification_commands == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["git", "status", "--short"],
+        ["git", "diff", "--name-only"],
+        ["git", "log"],
+    ],
+    ids=["status", "diff-name-only", "log"],
+)
+def test_scope_rejects_unsafe_git_verification_commands(
+    tmp_path: Path, git_repository: Path, argv: list[str]
+) -> None:
+    scope = MockStep(
+        Phase.SCOPE,
+        {
+            "summary": "Unsafe Git verifier proposal",
+            "components": ["calculator"],
+            "allowed_files": ["calc.py", "test_calc.py"],
+            "acceptance_criteria": ["tests pass"],
+            "verification_commands": [{"category": "DIFF_CHECK", "argv": argv}],
+            "security_sensitive": False,
+            "requested_actions": [],
+        },
+    )
+    orchestrator = _orchestrator(tmp_path, [_inspect(), scope])
+    run = orchestrator.create_run(
+        git_repository, "Reject unsafe Git verifier", run_id="unsafe-scope-git"
+    )
+
+    completed, transitions = orchestrator.execute(run.run_id)
+
+    assert [transition.to_phase for transition in transitions] == [Phase.SCOPE]
+    assert completed.status is RunStatus.BLOCKED
+    assert completed.blockers[-1].code == "UNSAFE_VERIFICATION"
+    assert "unsafe proposed verifier during SCOPE" in completed.blockers[-1].message
+    assert "category=DIFF_CHECK" in completed.blockers[-1].message
+    assert f"argv={' '.join(argv)}" in completed.blockers[-1].message
+    assert completed.verification_commands == []
+
+
+def test_scope_rejection_diagnostic_redacts_command_secrets(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    secret = "scope-secret-value"
+    scope = MockStep(
+        Phase.SCOPE,
+        {
+            "summary": "Unsafe verifier proposal containing a credential-shaped argument",
+            "components": ["calculator"],
+            "allowed_files": ["calc.py", "test_calc.py"],
+            "acceptance_criteria": ["tests pass"],
+            "verification_commands": [
+                {
+                    "category": "DIFF_CHECK",
+                    "argv": ["git", "status", "--short", f"token={secret}"],
+                }
+            ],
+            "security_sensitive": False,
+            "requested_actions": [],
+        },
+    )
+    orchestrator = _orchestrator(tmp_path, [_inspect(), scope])
+    run = orchestrator.create_run(
+        git_repository, "Redact unsafe verifier diagnostics", run_id="redacted-scope-git"
+    )
+
+    completed, _ = orchestrator.execute(run.run_id)
+
+    assert completed.blockers[-1].code == "UNSAFE_VERIFICATION"
+    assert secret not in completed.blockers[-1].message
+    assert "token=[REDACTED]" in completed.blockers[-1].message
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["git", "status", "--short"],
+        ["git", "diff", "--name-only"],
+        ["git", "log"],
+    ],
+    ids=["status", "diff-name-only", "log"],
+)
+def test_safe_verifier_rejects_persisted_unsafe_git_commands(
+    tmp_path: Path, git_repository: Path, argv: list[str]
+) -> None:
+    orchestrator = _orchestrator(tmp_path, [])
+    run = orchestrator.create_run(
+        git_repository, "Reject persisted unsafe Git verifier", run_id="persisted-unsafe-git"
+    )
+    command = VerificationCommand(category=CommandCategory.DIFF_CHECK, argv=argv)
+
+    with pytest.raises(
+        VerificationError,
+        match="only `git diff --check` is an autonomous verifier command",
+    ):
+        SafeVerifier().run(run, [command])
 
 
 def test_autonomous_success_executes_all_phases(tmp_path: Path, git_repository: Path) -> None:
@@ -485,7 +692,6 @@ def _inspect() -> MockStep:
             "instruction_files": [],
             "git_state": "clean",
             "relevant_files": ["README.md"],
-            "verification_commands": [_VERIFY_COMMAND],
             "security_sensitive": False,
             "requested_actions": [],
         },
@@ -500,7 +706,6 @@ def _scoped_inspect() -> MockStep:
             "instruction_files": [],
             "git_state": "clean",
             "relevant_files": ["README.md"],
-            "verification_commands": [_SCOPED_VERIFY_COMMAND],
             "security_sensitive": False,
             "requested_actions": [],
         },
@@ -677,6 +882,25 @@ def _write_test(workspace: Path) -> None:
         "class AddTest(unittest.TestCase):\n"
         "    def test_add(self):\n"
         "        self.assertEqual(add(2, 3), 5)\n",
+        encoding="utf-8",
+    )
+
+
+def _write_node_change(workspace: Path) -> None:
+    (workspace / "app.js").write_text(
+        '"use strict";\n\nmodule.exports = { add: (left, right) => left + right };\n',
+        encoding="utf-8",
+    )
+    test_directory = workspace / "test"
+    test_directory.mkdir()
+    (test_directory / "add.test.js").write_text(
+        '"use strict";\n\n'
+        'const assert = require("node:assert/strict");\n'
+        'const test = require("node:test");\n'
+        'const { add } = require("../app.js");\n\n'
+        'test("adds two values", () => {\n'
+        "  assert.equal(add(2, 3), 5);\n"
+        "});\n",
         encoding="utf-8",
     )
 

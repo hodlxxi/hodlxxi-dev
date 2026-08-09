@@ -31,7 +31,6 @@ def response_schema(phase: Phase) -> dict[str, object]:
                 "instruction_files": {"type": "array", "items": {"type": "string"}},
                 "git_state": {"type": "string"},
                 "relevant_files": {"type": "array", "items": {"type": "string"}},
-                "verification_commands": {"type": "array", "items": command},
                 "security_sensitive": {"type": "boolean"},
                 "requested_actions": requested_actions,
             }
@@ -207,7 +206,9 @@ def _phase_instruction(phase: Phase) -> str:
         return (
             "INSPECT: remain read-only. Inspect repository instructions (including nested "
             "AGENTS.md), git state, relevant code/tests/docs, and existing safe verification "
-            "entry points. Produce concise structured findings."
+            "entry points. Discovery commands and likely validation approaches are advisory "
+            "inspection evidence only. Do not propose or establish executable verifier commands; "
+            "verifier proposals begin in SCOPE. Produce concise structured findings."
         )
     if phase is Phase.SCOPE:
         return (
