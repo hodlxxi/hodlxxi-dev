@@ -26,6 +26,7 @@ from hodl_dev.executor import (
 from hodl_dev.models import (
     SCHEMA_VERSION,
     Blocker,
+    CommandCategory,
     DevelopmentRun,
     FailureClassification,
     FailureKind,
@@ -56,7 +57,7 @@ from hodl_dev.phases import (
 )
 from hodl_dev.policy import DEFAULT_FORBIDDEN_ACTIONS, Action, PolicyEngine
 from hodl_dev.routing import Router, Transition
-from hodl_dev.safety import sanitize_text
+from hodl_dev.safety import sanitize_text, sanitized_command
 from hodl_dev.verification import (
     SafeVerifier,
     default_commands,
@@ -73,7 +74,6 @@ _INSPECT_FIELDS = {
     "instruction_files",
     "git_state",
     "relevant_files",
-    "verification_commands",
     "security_sensitive",
     "requested_actions",
 }
@@ -329,7 +329,6 @@ class DevelopmentOrchestrator:
             git_state=sanitize_text(string_field(response, "git_state", Phase.INSPECT)),
             relevant_files=relevant_files,
         )
-        self._add_verification_commands(run, response["verification_commands"])
         if bool_field(response, "security_sensitive", Phase.INSPECT):
             self.policy.enforce(run, Action.SECURITY_SENSITIVE_DEVELOPMENT)
         if _is_blocked(run):
@@ -360,7 +359,7 @@ class DevelopmentOrchestrator:
         run.scope = components
         run.allowed_files = list(dict.fromkeys(allowed_files))
         run.acceptance_criteria = list(dict.fromkeys(acceptance))
-        self._add_verification_commands(run, response["verification_commands"])
+        self._add_verification_commands(run, response["verification_commands"], Phase.SCOPE)
         proposed_security = bool_field(response, "security_sensitive", Phase.SCOPE)
         if security_sensitive(run, proposed_security):
             self.policy.enforce(run, Action.SECURITY_SENSITIVE_DEVELOPMENT)
@@ -389,7 +388,7 @@ class DevelopmentOrchestrator:
             if value.strip()
         ]
         run.acceptance_criteria = list(dict.fromkeys([*run.acceptance_criteria, *refinements]))
-        self._add_verification_commands(run, response["verification_commands"])
+        self._add_verification_commands(run, response["verification_commands"], Phase.PLAN)
         return self.router.advance(run)
 
     def _implement(self, run: DevelopmentRun) -> Transition | None:
@@ -673,10 +672,16 @@ class DevelopmentOrchestrator:
                     self.policy.enforce(run, action)
                     return
 
-    def _add_verification_commands(self, run: DevelopmentRun, value: object) -> None:
-        self._replace_verification_commands(
-            run, [*run.verification_commands, *parse_proposed_commands(value)]
-        )
+    def _add_verification_commands(self, run: DevelopmentRun, value: object, phase: Phase) -> None:
+        try:
+            proposed = parse_proposed_commands(value)
+        except VerificationError as exc:
+            context = _rejected_verifier_context(value)
+            detail = sanitize_text(str(exc), limit=1_000)
+            raise VerificationError(
+                f"unsafe proposed verifier during {phase.value}: {context}; {detail}"
+            ) from exc
+        self._replace_verification_commands(run, [*run.verification_commands, *proposed])
 
     @staticmethod
     def _replace_verification_commands(
@@ -752,3 +757,38 @@ class DevelopmentOrchestrator:
 
 def _is_blocked(run: DevelopmentRun) -> bool:
     return run.status is RunStatus.BLOCKED
+
+
+def _rejected_verifier_context(value: object) -> str:
+    if not isinstance(value, list):
+        return "verification_commands=[invalid list]"
+    for index, item in enumerate(value):
+        try:
+            parse_proposed_commands([item])
+        except VerificationError:
+            return _verifier_entry_context(index, item)
+    return "verification_commands=[invalid payload]"
+
+
+def _verifier_entry_context(index: int, item: object) -> str:
+    if not isinstance(item, dict):
+        return f"verification_commands[{index}] category=[invalid] argv=[invalid]"
+    claimed = item.get("category")
+    if isinstance(claimed, str):
+        try:
+            category = CommandCategory(claimed).value
+        except ValueError:
+            category = "[invalid]"
+    else:
+        category = "[invalid]"
+    raw_argv = item.get("argv")
+    argv: list[str] = []
+    if isinstance(raw_argv, list):
+        for part in raw_argv:
+            if not isinstance(part, str):
+                return f"verification_commands[{index}] category={category} argv=[invalid]"
+            argv.append(part)
+    else:
+        return f"verification_commands[{index}] category={category} argv=[invalid]"
+    command = sanitized_command(argv) if argv else "[invalid]"
+    return f"verification_commands[{index}] category={category} argv={command}"
