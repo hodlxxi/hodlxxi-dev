@@ -258,6 +258,16 @@ def test_autonomous_success_executes_all_phases(tmp_path: Path, git_repository: 
     assert completed.effective_review_outcome() is Outcome.PASS
     assert completed.reviewer_session_ids[-1] != completed.agent_session_id
     assert completed.changed_files == ["calc.py", "test_calc.py"]
+    assert [command.argv for command in completed.verification_commands] == [
+        _VERIFY_COMMAND["argv"]
+    ]
+    current_verification = completed.current_verification_result()
+    assert current_verification is not None
+    assert [item.command for item in current_verification.command_results] == [
+        "python3 -m unittest discover -p test_calc.py",
+        "git diff --check",
+        "python3 -m pytest",
+    ]
 
 
 def test_verify_fail_diagnose_repair_verify_and_stale_evidence(
@@ -286,6 +296,9 @@ def test_verify_fail_diagnose_repair_verify_and_stale_evidence(
     assert current_verification.iteration == 1
     assert completed.diagnoses[-1].root_cause == "add subtracts instead of adding"
     assert any(event.kind == "verification_invalidated" for event in completed.trace)
+    assert [command.argv for command in completed.verification_commands] == [
+        _VERIFY_COMMAND["argv"]
+    ]
 
 
 def test_review_fail_routes_to_repair_then_fresh_verify(

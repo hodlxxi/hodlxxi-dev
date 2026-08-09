@@ -27,6 +27,10 @@ code or timeout, duration, PASS/FAIL, SHA-256 output digest, and bounded redacte
 summary. PASS command evidence is structurally invalid unless the return code is
 zero and it did not time out.
 
+`verification_commands` retains only validated SCOPE/PLAN proposals. Repository-derived
+defaults are recomputed for each VERIFY iteration, combined with those persisted proposals,
+and recorded as per-command result evidence without being promoted to persisted authority.
+
 Verification evidence belongs to an iteration. `REPAIR -> VERIFY` increments the
 iteration and resets review, so earlier verification remains historical but is not
 effective. A review is effective only for the current iteration and only when marked

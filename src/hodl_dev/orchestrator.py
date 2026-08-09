@@ -427,16 +427,17 @@ class DevelopmentOrchestrator:
         changed = self.worktrees.changed_files(run)
         if not self.policy.enforce_scope(run, changed).allowed:
             return None
-        commands = [*run.verification_commands, *default_commands(Path(run.workspace_path))]
-        self._replace_verification_commands(run, commands)
-        if not has_meaningful_verification(run.verification_commands, changed):
+        commands = _deduplicate_verification_commands(
+            [*run.verification_commands, *default_commands(Path(run.workspace_path))]
+        )
+        if not has_meaningful_verification(commands, changed):
             self._block(
                 run,
                 "NO_MEANINGFUL_VERIFICATION",
                 "no safe repository-local verification command covers changed code",
             )
             return None
-        result = self.verifier.run(run, run.verification_commands)
+        result = self.verifier.run(run, commands)
         self.worktrees.validate_run_workspace(run)
         run.verification_results.append(result)
         self._event(run, "verification", f"{result.outcome.value}: {result.summary}")
@@ -687,14 +688,7 @@ class DevelopmentOrchestrator:
     def _replace_verification_commands(
         run: DevelopmentRun, commands: list[VerificationCommand]
     ) -> None:
-        unique: list[VerificationCommand] = []
-        seen: set[tuple[str, ...]] = set()
-        for command in commands:
-            key = tuple(command.argv)
-            if key not in seen:
-                seen.add(key)
-                unique.append(command)
-        run.verification_commands = unique
+        run.verification_commands = _deduplicate_verification_commands(commands)
 
     @staticmethod
     def _safe_paths(run: DevelopmentRun, values: list[str], field_name: str) -> list[str]:
@@ -757,6 +751,19 @@ class DevelopmentOrchestrator:
 
 def _is_blocked(run: DevelopmentRun) -> bool:
     return run.status is RunStatus.BLOCKED
+
+
+def _deduplicate_verification_commands(
+    commands: list[VerificationCommand],
+) -> list[VerificationCommand]:
+    unique: list[VerificationCommand] = []
+    seen: set[tuple[str, ...]] = set()
+    for command in commands:
+        key = tuple(command.argv)
+        if key not in seen:
+            seen.add(key)
+            unique.append(command)
+    return unique
 
 
 def _rejected_verifier_context(value: object) -> str:

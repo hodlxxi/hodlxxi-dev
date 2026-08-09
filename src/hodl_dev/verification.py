@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -38,6 +39,9 @@ _ALLOWED_NPM_SCRIPTS: Final = frozenset(
 _NODE_SOURCE_SUFFIXES: Final = frozenset({".cjs", ".js", ".mjs"})
 _NODE_PATH_COMPONENT: Final = re.compile(r"[A-Za-z0-9_@+.-]+")
 _NODE_GLOB_CHARACTERS: Final = frozenset({"*", "?", "[", "]", "{", "}"})
+_PYTEST_DISCOVERY_IGNORED_DIRECTORIES: Final = frozenset(
+    {".git", ".nox", ".tox", ".venv", "__pycache__", "node_modules", "venv"}
+)
 _CODE_SUFFIXES: Final = frozenset(
     {
         ".c",
@@ -61,6 +65,7 @@ _CODE_SUFFIXES: Final = frozenset(
     }
 )
 _VERIFICATION_FILE_SIZE_LIMIT: Final = 16 * 1024 * 1024
+_RUNTIME_UNAVAILABLE_RETURN_CODE: Final = 127
 
 
 def parse_proposed_commands(value: object) -> list[VerificationCommand]:
@@ -145,12 +150,14 @@ def default_commands(workspace: Path) -> list[VerificationCommand]:
     commands = [
         VerificationCommand(category=CommandCategory.DIFF_CHECK, argv=["git", "diff", "--check"])
     ]
-    if (workspace / "pyproject.toml").is_file() or (workspace / "tests").is_dir():
+    if _has_pytest_tests(workspace):
         commands.append(
             VerificationCommand(category=CommandCategory.TEST, argv=["python3", "-m", "pytest"])
         )
+    native_node_tests = _has_native_node_tests(workspace)
     package_path = workspace / "package.json"
-    has_package_test_script = False
+    package_test_command: VerificationCommand | None = None
+    package_check_commands: list[VerificationCommand] = []
     if package_path.is_file():
         try:
             package: object = json.loads(package_path.read_text(encoding="utf-8"))
@@ -158,19 +165,24 @@ def default_commands(workspace: Path) -> list[VerificationCommand]:
             package = None
         if isinstance(package, dict) and isinstance(package.get("scripts"), dict):
             scripts = package["scripts"]
-            if "test" in scripts:
-                has_package_test_script = True
-                commands.append(
-                    VerificationCommand(category=CommandCategory.TEST, argv=["npm", "test"])
+            if _is_package_script(scripts.get("test")):
+                package_test_command = VerificationCommand(
+                    category=CommandCategory.TEST, argv=["npm", "test"]
                 )
             for script in ("lint", "typecheck", "check"):
-                if script in scripts:
-                    commands.append(
+                if _is_package_script(scripts.get(script)):
+                    package_check_commands.append(
                         VerificationCommand(
                             category=_script_category(script), argv=["npm", "run", script]
                         )
                     )
-    if not has_package_test_script and _has_native_node_tests(workspace):
+    package_runtime_available = package_test_command is not None and _runtime_available(
+        "npm", workspace
+    )
+    if package_test_command is not None and (package_runtime_available or not native_node_tests):
+        commands.append(package_test_command)
+    commands.extend(package_check_commands)
+    if native_node_tests and (package_test_command is None or not package_runtime_available):
         commands.append(VerificationCommand(category=CommandCategory.TEST, argv=["node", "--test"]))
     if (workspace / "Cargo.toml").is_file():
         commands.append(VerificationCommand(category=CommandCategory.TEST, argv=["cargo", "test"]))
@@ -242,6 +254,21 @@ class SafeVerifier:
             raise VerificationError("persisted verification category does not match command")
         workspace = Path(run.workspace_path).resolve()
         started = time.monotonic()
+        if not _runtime_available(command.argv[0], workspace):
+            summary = (
+                "verification runtime unavailable in controlled environment: "
+                f"{sanitized_command([command.argv[0]])}"
+            )
+            return CommandResult(
+                category=category,
+                command=sanitized_command(command.argv),
+                return_code=_RUNTIME_UNAVAILABLE_RETURN_CODE,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                outcome=Outcome.FAIL,
+                timed_out=False,
+                output_digest=sha256_bytes(summary.encode()),
+                output_summary=summary,
+            )
         with tempfile.TemporaryDirectory(prefix="hodl-dev-verify-") as temporary_name:
             temporary = Path(temporary_name).resolve()
             home = temporary / "home"
@@ -405,6 +432,33 @@ def _has_native_node_tests(workspace: Path) -> bool:
             ):
                 return True
     return False
+
+
+def _has_pytest_tests(workspace: Path) -> bool:
+    for _, directory_names, filenames in os.walk(workspace, followlinks=False):
+        directory_names[:] = sorted(
+            name for name in directory_names if name not in _PYTEST_DISCOVERY_IGNORED_DIRECTORIES
+        )
+        for filename in sorted(filenames):
+            if filename.endswith(".py") and (
+                filename.startswith("test_") or filename.endswith("_test.py")
+            ):
+                return True
+    return False
+
+
+def _is_package_script(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _runtime_available(executable: str, workspace: Path) -> bool:
+    environment = constrained_environment({}, home=workspace, temp=workspace)
+    if "/" not in executable:
+        return shutil.which(executable, path=environment["PATH"]) is not None
+    candidate = Path(executable)
+    if not candidate.is_absolute():
+        candidate = workspace / candidate
+    return candidate.is_file() and os.access(candidate, os.X_OK)
 
 
 def _javascript_category(program: str, arguments: list[str]) -> CommandCategory:
