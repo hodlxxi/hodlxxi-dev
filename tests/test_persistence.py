@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from hodl_dev.errors import PersistenceError, StateValidationError
-from hodl_dev.models import SCHEMA_VERSION, DevelopmentRun, Phase
+from hodl_dev.models import SCHEMA_VERSION, DevelopmentRun, Phase, VerificationPolicy
 from hodl_dev.persistence import RunStore
 from hodl_dev.routing import Router
 
@@ -28,6 +28,17 @@ def test_state_survives_save_and_reload(
 
     assert loaded == run
     assert stat.S_IMODE(store.path_for(run.run_id).stat().st_mode) == 0o600
+
+
+def test_explicit_only_survives_to_dict_from_dict(
+    run_factory: Callable[[], DevelopmentRun],
+) -> None:
+    run = run_factory()
+    run.verification_policy = VerificationPolicy.EXPLICIT_ONLY
+
+    restored = DevelopmentRun.from_dict(run.to_dict())
+
+    assert restored.verification_policy is VerificationPolicy.EXPLICIT_ONLY
 
 
 def test_resumed_state_continues_from_persisted_phase(
@@ -93,7 +104,7 @@ def test_state_rejects_source_as_workspace(
         run.validate()
 
 
-def test_schema_v1_has_one_explicit_strict_migration(
+def test_schema_v1_has_explicit_strict_migration(
     tmp_path: Path, run_factory: Callable[[], DevelopmentRun]
 ) -> None:
     store = RunStore(tmp_path / "runs")
@@ -120,6 +131,7 @@ def test_schema_v1_has_one_explicit_strict_migration(
         "last_diff_digest",
         "agent_timeout_seconds",
         "verification_timeout_seconds",
+        "verification_policy",
         "trace",
         "workspace_state",
         "cleanup_at",
@@ -132,4 +144,33 @@ def test_schema_v1_has_one_explicit_strict_migration(
 
     assert migrated.schema_version == SCHEMA_VERSION
     assert migrated.executor_backend == "checkpoint"
+    assert migrated.verification_policy is VerificationPolicy.REPOSITORY_DEFAULTS
     assert migrated.workspace_root == str(Path(migrated.workspace_path).parent)
+
+
+def test_schema_v2_migrates_to_repository_defaults(
+    tmp_path: Path, run_factory: Callable[[], DevelopmentRun]
+) -> None:
+    store = RunStore(tmp_path / "runs")
+    store.root.mkdir(parents=True)
+    raw = run_factory().to_dict()
+    raw["schema_version"] = 2
+    raw.pop("verification_policy")
+    store.path_for("test-run").write_text(json.dumps(raw), encoding="utf-8")
+
+    migrated = store.load("test-run")
+
+    assert migrated.schema_version == SCHEMA_VERSION
+    assert migrated.verification_policy is VerificationPolicy.REPOSITORY_DEFAULTS
+
+
+def test_schema_v2_migration_rejects_unknown_fields(
+    run_factory: Callable[[], DevelopmentRun],
+) -> None:
+    raw = run_factory().to_dict()
+    raw["schema_version"] = 2
+    raw.pop("verification_policy")
+    raw["agent_verification_policy"] = "explicit-only"
+
+    with pytest.raises(StateValidationError, match="unknown fields"):
+        DevelopmentRun.from_dict(raw)

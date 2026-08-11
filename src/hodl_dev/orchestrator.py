@@ -40,6 +40,7 @@ from hodl_dev.models import (
     RunStatus,
     TraceEvent,
     VerificationCommand,
+    VerificationPolicy,
     VerificationProfile,
     WorkspaceState,
     validate_run_id,
@@ -150,11 +151,16 @@ class DevelopmentOrchestrator:
         no_progress_limit: int = 2,
         agent_timeout_seconds: int = 900,
         verification_timeout_seconds: int = 300,
+        verification_policy: VerificationPolicy = VerificationPolicy.REPOSITORY_DEFAULTS,
     ) -> DevelopmentRun:
         identifier = run_id or str(uuid4())
         validate_run_id(identifier)
         if not objective.strip():
             raise StateValidationError("objective must not be empty")
+        if not isinstance(verification_policy, VerificationPolicy):
+            raise StateValidationError(
+                "verification_policy must be repository-defaults or explicit-only"
+            )
         if self.store.exists(identifier):
             raise PersistenceError(f"run already exists: {identifier}")
         repository_info = self.worktrees.inspect_repository(repository, base_ref)
@@ -177,6 +183,7 @@ class DevelopmentOrchestrator:
             no_progress_limit=no_progress_limit,
             agent_timeout_seconds=agent_timeout_seconds,
             verification_timeout_seconds=verification_timeout_seconds,
+            verification_policy=verification_policy,
         )
         run.last_diff_digest = self.worktrees.diff_digest(run)
         self._event(run, "run_created", f"isolated worktree created at base {run.base_sha}")
@@ -427,9 +434,18 @@ class DevelopmentOrchestrator:
         changed = self.worktrees.changed_files(run)
         if not self.policy.enforce_scope(run, changed).allowed:
             return None
-        commands = _deduplicate_verification_commands(
-            [*run.verification_commands, *default_commands(Path(run.workspace_path))]
-        )
+        if run.verification_policy is VerificationPolicy.REPOSITORY_DEFAULTS:
+            candidates = [
+                *run.verification_commands,
+                *default_commands(Path(run.workspace_path)),
+            ]
+        elif run.verification_policy is VerificationPolicy.EXPLICIT_ONLY:
+            candidates = list(run.verification_commands)
+        else:
+            raise StateValidationError(
+                f"unsupported verification policy: {run.verification_policy!r}"
+            )
+        commands = _deduplicate_verification_commands(candidates)
         if not has_meaningful_verification(commands, changed):
             self._block(
                 run,

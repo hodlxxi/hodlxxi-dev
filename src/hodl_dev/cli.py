@@ -16,7 +16,7 @@ from hodl_dev.executor import (
     CodexCliExecutor,
     UnavailableAgentExecutor,
 )
-from hodl_dev.models import DevelopmentRun, Outcome, RunStatus, TraceEvent
+from hodl_dev.models import DevelopmentRun, Outcome, RunStatus, TraceEvent, VerificationPolicy
 from hodl_dev.orchestrator import DevelopmentOrchestrator
 from hodl_dev.persistence import RunStore
 from hodl_dev.workspace import WorktreeManager
@@ -36,6 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--no-progress-limit", type=_positive_int, default=2)
     run_parser.add_argument("--agent-timeout", type=_positive_int, default=900)
     run_parser.add_argument("--verify-timeout", type=_positive_int, default=300)
+    run_parser.add_argument(
+        "--verification-policy",
+        type=VerificationPolicy,
+        choices=tuple(VerificationPolicy),
+        default=VerificationPolicy.REPOSITORY_DEFAULTS,
+        help="repository-derived defaults plus proposals, or persisted proposals only",
+    )
     _add_executor_arguments(run_parser, default="codex")
     _add_storage_arguments(run_parser, include_workspace=True)
     _add_output_arguments(run_parser)
@@ -108,6 +115,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 no_progress_limit=arguments.no_progress_limit,
                 agent_timeout_seconds=arguments.agent_timeout,
                 verification_timeout_seconds=arguments.verify_timeout,
+                verification_policy=arguments.verification_policy,
             )
             if executor is not None:
                 run, _ = orchestrator.execute(run.run_id)
