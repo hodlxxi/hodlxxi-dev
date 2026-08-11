@@ -11,7 +11,7 @@ from typing import Final, TypeVar
 
 from hodl_dev.errors import StateValidationError
 
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 3
 _RUN_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SHA_PATTERN: Final = re.compile(r"^[0-9a-fA-F]{40,64}$")
 _DIGEST_PATTERN: Final = re.compile(r"^[0-9a-f]{64}$")
@@ -53,6 +53,11 @@ class Outcome(StrEnum):
 class VerificationProfile(StrEnum):
     STANDARD = "STANDARD"
     ENHANCED = "ENHANCED"
+
+
+class VerificationPolicy(StrEnum):
+    REPOSITORY_DEFAULTS = "repository-defaults"
+    EXPLICIT_ONLY = "explicit-only"
 
 
 class RiskSeverity(StrEnum):
@@ -478,6 +483,7 @@ class DevelopmentRun:
     status: RunStatus = RunStatus.ACTIVE
     security_sensitive: bool = False
     verification_profile: VerificationProfile = VerificationProfile.STANDARD
+    verification_policy: VerificationPolicy = VerificationPolicy.REPOSITORY_DEFAULTS
     executor_backend: str = "checkpoint"
     agent_session_id: str | None = None
     reviewer_session_ids: list[str] = field(default_factory=list)
@@ -499,6 +505,10 @@ class DevelopmentRun:
         if self.schema_version != SCHEMA_VERSION:
             raise StateValidationError(
                 f"unsupported schema_version {self.schema_version}; expected {SCHEMA_VERSION}"
+            )
+        if not isinstance(self.verification_policy, VerificationPolicy):
+            raise StateValidationError(
+                "verification_policy must be repository-defaults or explicit-only"
             )
         validate_run_id(self.run_id)
         if not self.objective.strip():
@@ -691,6 +701,7 @@ class DevelopmentRun:
             "status": self.status.value,
             "security_sensitive": self.security_sensitive,
             "verification_profile": self.verification_profile.value,
+            "verification_policy": self.verification_policy.value,
             "executor_backend": self.executor_backend,
             "agent_session_id": self.agent_session_id,
             "reviewer_session_ids": list(self.reviewer_session_ids),
@@ -759,6 +770,9 @@ class DevelopmentRun:
             verification_profile=_enum(
                 VerificationProfile, data["verification_profile"], "verification_profile"
             ),
+            verification_policy=_enum(
+                VerificationPolicy, data["verification_policy"], "verification_policy"
+            ),
             executor_backend=_string(data["executor_backend"], "executor_backend"),
             agent_session_id=_optional_string(data["agent_session_id"], "agent_session_id"),
             reviewer_session_ids=_string_list(data["reviewer_session_ids"], "reviewer_session_ids"),
@@ -813,6 +827,7 @@ class DevelopmentRun:
             "status",
             "security_sensitive",
             "verification_profile",
+            "verification_policy",
             "executor_backend",
             "agent_session_id",
             "reviewer_session_ids",
@@ -844,10 +859,14 @@ def _upgrade_state(raw: Mapping[str, object]) -> Mapping[str, object]:
     version = _integer(raw.get("schema_version"), "schema_version")
     if version == SCHEMA_VERSION:
         return raw
-    if version != 1:
-        raise StateValidationError(
-            f"unsupported schema_version {version}; expected {SCHEMA_VERSION}"
-        )
+    if version == 1:
+        return _upgrade_v2_to_v3(_upgrade_v1_to_v2(raw))
+    if version == 2:
+        return _upgrade_v2_to_v3(raw)
+    raise StateValidationError(f"unsupported schema_version {version}; expected {SCHEMA_VERSION}")
+
+
+def _upgrade_v1_to_v2(raw: Mapping[str, object]) -> Mapping[str, object]:
     v1_fields = {
         "schema_version",
         "run_id",
@@ -875,7 +894,7 @@ def _upgrade_state(raw: Mapping[str, object]) -> Mapping[str, object]:
     }
     _require_exact_fields(raw, "schema version 1 development run", v1_fields)
     upgraded = dict(raw)
-    upgraded["schema_version"] = SCHEMA_VERSION
+    upgraded["schema_version"] = 2
     upgraded["workspace_root"] = str(Path(_string(raw["workspace_path"], "workspace_path")).parent)
     upgraded["protected_source_digest"] = ""
     upgraded["verification_commands"] = []
@@ -912,6 +931,59 @@ def _upgrade_state(raw: Mapping[str, object]) -> Mapping[str, object]:
         }
     )
     upgraded["review_result"] = old_review
+    return upgraded
+
+
+def _upgrade_v2_to_v3(raw: Mapping[str, object]) -> Mapping[str, object]:
+    v2_fields = {
+        "schema_version",
+        "run_id",
+        "objective",
+        "repository",
+        "base_branch",
+        "base_sha",
+        "workspace_path",
+        "workspace_branch",
+        "workspace_root",
+        "protected_source_digest",
+        "acceptance_criteria",
+        "scope",
+        "allowed_files",
+        "forbidden_actions",
+        "current_phase",
+        "iteration",
+        "changed_files",
+        "verification_commands",
+        "verification_results",
+        "failures",
+        "diagnoses",
+        "risks",
+        "review_result",
+        "blockers",
+        "status",
+        "security_sensitive",
+        "verification_profile",
+        "executor_backend",
+        "agent_session_id",
+        "reviewer_session_ids",
+        "inspection",
+        "implementation_plan",
+        "max_repair_iterations",
+        "repeated_failure_limit",
+        "no_progress_limit",
+        "failure_fingerprints",
+        "no_progress_count",
+        "last_diff_digest",
+        "agent_timeout_seconds",
+        "verification_timeout_seconds",
+        "trace",
+        "workspace_state",
+        "cleanup_at",
+    }
+    _require_exact_fields(raw, "schema version 2 development run", v2_fields)
+    upgraded = dict(raw)
+    upgraded["schema_version"] = SCHEMA_VERSION
+    upgraded["verification_policy"] = VerificationPolicy.REPOSITORY_DEFAULTS.value
     return upgraded
 
 

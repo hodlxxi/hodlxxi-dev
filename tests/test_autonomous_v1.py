@@ -14,6 +14,7 @@ from hodl_dev.models import (
     Phase,
     RunStatus,
     VerificationCommand,
+    VerificationPolicy,
     VerificationProfile,
     WorkspaceState,
 )
@@ -141,6 +142,25 @@ def test_inspect_schema_rejects_verification_command_smuggling(
 
 
 @pytest.mark.parametrize(
+    "phase",
+    [
+        Phase.INSPECT,
+        Phase.SCOPE,
+        Phase.PLAN,
+        Phase.IMPLEMENT,
+        Phase.DIAGNOSE,
+        Phase.REPAIR,
+        Phase.REVIEW,
+    ],
+)
+def test_agent_response_schemas_cannot_edit_verification_policy(phase: Phase) -> None:
+    properties = response_schema(phase)["properties"]
+
+    assert isinstance(properties, dict)
+    assert "verification_policy" not in properties
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         ["git", "status", "--short"],
@@ -166,7 +186,10 @@ def test_scope_rejects_unsafe_git_verification_commands(
     )
     orchestrator = _orchestrator(tmp_path, [_inspect(), scope])
     run = orchestrator.create_run(
-        git_repository, "Reject unsafe Git verifier", run_id="unsafe-scope-git"
+        git_repository,
+        "Reject unsafe Git verifier",
+        run_id="unsafe-scope-git",
+        verification_policy=VerificationPolicy.EXPLICIT_ONLY,
     )
 
     completed, transitions = orchestrator.execute(run.run_id)
@@ -256,6 +279,7 @@ def test_autonomous_success_executes_all_phases(tmp_path: Path, git_repository: 
     ]
     assert completed.effective_verification_outcome() is Outcome.PASS
     assert completed.effective_review_outcome() is Outcome.PASS
+    assert completed.verification_policy is VerificationPolicy.REPOSITORY_DEFAULTS
     assert completed.reviewer_session_ids[-1] != completed.agent_session_id
     assert completed.changed_files == ["calc.py", "test_calc.py"]
     assert [command.argv for command in completed.verification_commands] == [
@@ -268,6 +292,101 @@ def test_autonomous_success_executes_all_phases(tmp_path: Path, git_repository: 
         "git diff --check",
         "python3 -m pytest",
     ]
+
+
+def test_explicit_only_executes_proposed_verifier_without_repository_defaults(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    orchestrator = _orchestrator(
+        tmp_path, [_inspect(), _scope(), _plan(), _good_implement(), _pass_review()]
+    )
+    run = orchestrator.create_run(
+        git_repository,
+        "Add an add function and tests",
+        run_id="explicit-only",
+        verification_policy=VerificationPolicy.EXPLICIT_ONLY,
+    )
+
+    completed, _ = orchestrator.execute(run.run_id)
+
+    assert completed.status is RunStatus.READY_FOR_PR
+    assert completed.verification_policy is VerificationPolicy.EXPLICIT_ONLY
+    current_verification = completed.current_verification_result()
+    assert current_verification is not None
+    executed = [item.command for item in current_verification.command_results]
+    assert executed == ["python3 -m unittest discover -p test_calc.py"]
+    assert "python3 -m pytest" not in executed
+    assert "git diff --check" not in executed
+
+
+def test_explicit_only_does_not_execute_repository_make_test(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    scope_response = dict(_scope().response)
+    scope_response["allowed_files"] = ["calc.py", "test_calc.py", "Makefile"]
+    implement = MockStep(
+        Phase.IMPLEMENT,
+        _edit_response(["calc.py", "test_calc.py", "Makefile"]),
+        _write_good_change_with_failing_make_test,
+    )
+    orchestrator = _orchestrator(
+        tmp_path,
+        [
+            _inspect(),
+            MockStep(Phase.SCOPE, scope_response),
+            _plan(),
+            implement,
+            _pass_review(),
+        ],
+    )
+    run = orchestrator.create_run(
+        git_repository,
+        "Add code without running repository-derived Make targets",
+        run_id="explicit-no-make",
+        verification_policy=VerificationPolicy.EXPLICIT_ONLY,
+    )
+
+    completed, _ = orchestrator.execute(run.run_id)
+
+    assert completed.status is RunStatus.READY_FOR_PR
+    current_verification = completed.current_verification_result()
+    assert current_verification is not None
+    assert all(item.command != "make test" for item in current_verification.command_results)
+
+
+def test_explicit_only_blocks_changed_code_without_meaningful_verification(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    scope_response = dict(_scope().response)
+    scope_response["verification_commands"] = [
+        {"category": "DIFF_CHECK", "argv": ["git", "diff", "--check"]}
+    ]
+    plan_response = dict(_plan().response)
+    plan_response["verification_commands"] = []
+    orchestrator = _orchestrator(
+        tmp_path,
+        [
+            _inspect(),
+            MockStep(Phase.SCOPE, scope_response),
+            MockStep(Phase.PLAN, plan_response),
+            _good_implement(),
+        ],
+    )
+    run = orchestrator.create_run(
+        git_repository,
+        "Block changed code without a meaningful non-diff verifier",
+        run_id="explicit-no-verifier",
+        verification_policy=VerificationPolicy.EXPLICIT_ONLY,
+    )
+
+    completed, _ = orchestrator.execute(run.run_id)
+
+    assert completed.status is RunStatus.BLOCKED
+    assert completed.blockers[-1].code == "NO_MEANINGFUL_VERIFICATION"
+    assert [command.argv for command in completed.verification_commands] == [
+        ["git", "diff", "--check"]
+    ]
+    assert completed.verification_results == []
 
 
 def test_verify_fail_diagnose_repair_verify_and_stale_evidence(
@@ -438,11 +557,20 @@ def test_generated_artifacts_do_not_reset_repair_no_progress(
 def test_repeated_identical_verification_failure_blocks(
     tmp_path: Path, git_repository: Path
 ) -> None:
+    scope_response = dict(_scope().response)
+    scope_response["allowed_files"] = ["calc.py", "Makefile"]
+    scope_response["verification_commands"] = [{"category": "TEST", "argv": ["make", "test"]}]
+    plan_response = dict(_plan().response)
+    plan_response["verification_commands"] = [{"category": "TEST", "argv": ["make", "test"]}]
     steps = [
         _inspect(),
-        _scope(),
-        _plan(),
-        _bad_implement(),
+        MockStep(Phase.SCOPE, scope_response),
+        MockStep(Phase.PLAN, plan_response),
+        MockStep(
+            Phase.IMPLEMENT,
+            _edit_response(["calc.py", "Makefile"]),
+            _write_bad_change_with_failing_make_test,
+        ),
         _diagnose(),
         _repair_still_bad(),
     ]
@@ -481,6 +609,28 @@ def test_security_sensitive_work_gets_enhanced_verification_and_review(
     assert current_verification is not None
     assert current_verification.enhanced
     assert completed.review_result.enhanced
+
+
+def test_explicit_only_preserves_enhanced_verification_requirement(
+    tmp_path: Path, git_repository: Path
+) -> None:
+    orchestrator = _orchestrator(tmp_path, [_inspect(), _scope(), _plan(), _good_implement()])
+    run = orchestrator.create_run(
+        git_repository,
+        "Implement a secure authentication add helper and tests",
+        run_id="security-explicit-only",
+        verification_policy=VerificationPolicy.EXPLICIT_ONLY,
+    )
+
+    completed, _ = orchestrator.execute(run.run_id)
+
+    assert completed.verification_profile is VerificationProfile.ENHANCED
+    assert completed.status is RunStatus.BLOCKED
+    assert completed.blockers[-1].code == "ENHANCED_VERIFICATION_INSUFFICIENT"
+    current_verification = completed.current_verification_result()
+    assert current_verification is not None
+    assert current_verification.outcome is Outcome.PASS
+    assert not current_verification.enhanced
 
 
 def test_scope_drift_from_agent_edit_blocks(tmp_path: Path, git_repository: Path) -> None:
@@ -601,7 +751,12 @@ def test_review_unknown_cannot_reach_ready(tmp_path: Path, git_repository: Path)
 def test_resume_continues_from_persisted_real_phase(tmp_path: Path, git_repository: Path) -> None:
     steps = [_plan(), _good_implement(), _pass_review()]
     orchestrator = _orchestrator(tmp_path, steps)
-    run = orchestrator.create_run(git_repository, "Add an add function and tests", run_id="resume")
+    run = orchestrator.create_run(
+        git_repository,
+        "Add an add function and tests",
+        run_id="resume",
+        verification_policy=VerificationPolicy.EXPLICIT_ONLY,
+    )
     run.inspection = InspectionFindings(summary="persisted inspection")
     run.scope = ["calculator"]
     run.allowed_files = ["calc.py", "test_calc.py"]
@@ -619,6 +774,12 @@ def test_resume_continues_from_persisted_real_phase(tmp_path: Path, git_reposito
 
     assert transitions[0].from_phase is Phase.PLAN
     assert completed.status is RunStatus.READY_FOR_PR
+    assert completed.verification_policy is VerificationPolicy.EXPLICIT_ONLY
+    current_verification = completed.current_verification_result()
+    assert current_verification is not None
+    assert [item.command for item in current_verification.command_results] == [
+        "python3 -m unittest discover -p test_calc.py"
+    ]
 
 
 @pytest.mark.parametrize("tamper", ["branch", "missing", "stale"])
@@ -877,6 +1038,16 @@ def _edit_response(changed_files: list[str]) -> dict[str, object]:
 def _write_good_change(workspace: Path) -> None:
     (workspace / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
     _write_test(workspace)
+
+
+def _write_good_change_with_failing_make_test(workspace: Path) -> None:
+    _write_good_change(workspace)
+    (workspace / "Makefile").write_text("test:\n\t@false\n", encoding="utf-8")
+
+
+def _write_bad_change_with_failing_make_test(workspace: Path) -> None:
+    (workspace / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (workspace / "Makefile").write_text("test:\n\t@false\n", encoding="utf-8")
 
 
 def _write_bad_change(workspace: Path) -> None:

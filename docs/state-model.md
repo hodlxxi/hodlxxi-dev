@@ -1,10 +1,11 @@
 # State model
 
 `DevelopmentRun` in `src/hodl_dev/models.py` is authoritative. V1 uses
-`schema_version = 2`; loaders reject missing, unknown, or unsupported fields. There
-is one exact schema-v1-to-v2 migration with fail-closed unknown-field checks. A v1
-run establishes its previously absent protected-source fingerprint at the first
-successful workspace revalidation.
+`schema_version = 3`; loaders reject missing, unknown, or unsupported fields. There
+are exact schema-v1-to-v2 and schema-v2-to-v3 migrations with fail-closed unknown-field
+checks. A v1 run establishes its previously absent protected-source fingerprint at
+the first successful workspace revalidation. Historical v1 and v2 runs migrate to
+the `repository-defaults` verification policy, preserving their prior behavior.
 
 ## Durable fields
 
@@ -16,7 +17,7 @@ successful workspace revalidation.
 | Approved work | `acceptance_criteria`, `scope`, `allowed_files`, `forbidden_actions`, `implementation_plan` |
 | Routing | `current_phase`, `iteration`, `status` |
 | Agent | `executor_backend`, opaque primary/reviewer session IDs, `inspection` |
-| Verification | validated argv commands, aggregate results, per-command evidence |
+| Verification | durable policy, validated argv commands, aggregate results, per-command evidence |
 | Failure/repair | failures, diagnoses, fingerprints, progress counters, repair limits |
 | Review | outcome, iteration, independent backend/session, structured findings |
 | Assurance | risks, `security_sensitive`, `verification_profile` |
@@ -27,9 +28,14 @@ code or timeout, duration, PASS/FAIL, SHA-256 output digest, and bounded redacte
 summary. PASS command evidence is structurally invalid unless the return code is
 zero and it did not time out.
 
-`verification_commands` retains only validated SCOPE/PLAN proposals. Repository-derived
-defaults are recomputed for each VERIFY iteration, combined with those persisted proposals,
-and recorded as per-command result evidence without being promoted to persisted authority.
+`verification_commands` retains only validated SCOPE/PLAN proposals. When the durable
+`verification_policy` is `repository-defaults`, repository-derived defaults are recomputed
+for each VERIFY iteration, combined with those persisted proposals, and recorded as
+per-command result evidence without being promoted to persisted authority. When an operator
+selects `explicit-only` at run creation, VERIFY uses only the validated persisted proposals.
+`explicit-only` does not weaken command parsing or executable allowlisting, `SafeVerifier`
+confinement, scope enforcement, meaningful-verification requirements, verification profiles,
+or enhanced verification requirements.
 
 Verification evidence belongs to an iteration. `REPAIR -> VERIFY` increments the
 iteration and resets review, so earlier verification remains historical but is not
